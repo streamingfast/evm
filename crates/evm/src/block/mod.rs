@@ -1,21 +1,21 @@
 //! Block execution abstraction.
 
 use crate::{Evm, EvmFactory, FromRecoveredTx, FromTxWithEncoded, RecoveredTx, ToTxEnv};
-use alloc::{boxed::Box, vec::Vec};
+use alloc::vec::Vec;
 use alloy_consensus::transaction::Recovered;
 use alloy_eips::{eip2718::WithEncoded, eip7685::Requests};
 use revm::{
-    context::result::{ExecutionResult, ResultAndState},
-    context_interface::either::Either,
-    inspector::NoOpInspector,
+    context::result::ResultAndState, context_interface::either::Either, inspector::NoOpInspector,
     Inspector,
 };
 
 mod error;
 pub use error::*;
 
-mod state_hook;
-pub use state_hook::*;
+mod gas_output;
+pub use gas_output::*;
+
+pub use revm::{NoopHook, OnStateHook};
 
 pub mod system_calls;
 pub use system_calls::*;
@@ -54,7 +54,8 @@ impl<T> Default for BlockExecutionResult<T> {
 /// Helper trait to encapsulate requirements for a type to be used as input for [`BlockExecutor`].
 ///
 /// This trait combines the requirements for a transaction to be executable by a block executor:
-/// - Must be convertible to the EVM's transaction environment
+/// - Must be convertible to the EVM's transaction environment, such as revm's
+///   [`TxEnv`](revm::context::TxEnv)
 /// - Must provide access to the transaction and signer via [`RecoveredTx`]
 ///
 /// The trait ensures that the block executor can both execute the transaction in the EVM
@@ -71,7 +72,8 @@ pub trait ExecutableTxParts<TxEnv, T> {
     /// The recovered transaction accessor type.
     type Recovered: RecoveredTx<T>;
 
-    /// Converts the transaction to an executable environment and a recovered transaction itself.
+    /// Converts the transaction into the executable transaction environment (`TxEnv`) and the
+    /// original recovered transaction.
     fn into_parts(self) -> (TxEnv, Self::Recovered);
 }
 
@@ -213,8 +215,8 @@ pub trait BlockExecutor {
     ///    [`Recovered<Self::Transaction>`](alloy_consensus::transaction::Recovered) (with sender)
     /// 2. [`Recovered<Self::Transaction>`](alloy_consensus::transaction::Recovered) →
     ///    [`TxEnv`](revm::context::TxEnv) (via [`FromRecoveredTx`])
-    /// 3. [`TxEnv`](revm::context::TxEnv) → EVM execution → [`ExecutionResult`]
-    /// 4. [`ExecutionResult`] + `Self::Transaction` → `Self::Receipt`
+    /// 3. [`TxEnv`](revm::context::TxEnv) → EVM execution → [`Self::Result`](BlockExecutor::Result)
+    /// 4. [`Self::Result`](BlockExecutor::Result) + `Self::Transaction` → `Self::Receipt`
     ///
     /// Common examples:
     /// - [`EthereumTxEnvelope`](alloy_consensus::EthereumTxEnvelope) for all Ethereum transaction
@@ -257,12 +259,61 @@ pub trait BlockExecutor {
     fn execute_transaction(
         &mut self,
         tx: impl ExecutableTx<Self>,
-    ) -> Result<u64, BlockExecutionError> {
+    ) -> Result<GasOutput, BlockExecutionError> {
         self.execute_transaction_with_result_closure(tx, |_| ())
     }
 
+    /// Executes a single transaction at its zero-based index in the block and applies execution
+    /// result to internal state.
+    ///
+    /// This is equivalent to [`execute_transaction`](Self::execute_transaction), but first sets
+    /// the underlying database's BAL index for the transaction's position in the block. BAL uses
+    /// index `0` for pre-execution changes, transaction indexes are shifted by one (`tx_index + 1`)
+    /// and post-execution changes use the index after the last transaction. This means transaction
+    /// `0` is executed at BAL index `1`, transaction `1` at BAL index `2`, and so on.
+    ///
+    /// Callers that execute transactions individually should prefer this method when the
+    /// transaction index in the block is known, so BAL reads and writes are attributed to the
+    /// correct EIP-7928 index.
+    fn execute_transaction_with_index(
+        &mut self,
+        tx: impl ExecutableTx<Self>,
+        tx_index: usize,
+    ) -> Result<GasOutput, BlockExecutionError>
+    where
+        <Self::Evm as Evm>::DB: BalIndexedDatabase,
+    {
+        self.execute_transaction_with_index_and_result_closure(tx, tx_index, |_| ())
+    }
+
+    /// Executes a single transaction at its zero-based index in the block and invokes the given
+    /// closure with the internal [`Self::Result`](BlockExecutor::Result) produced by the EVM.
+    ///
+    /// This is the indexed counterpart to
+    /// [`execute_transaction_with_result_closure`](Self::execute_transaction_with_result_closure).
+    /// It first sets the underlying database's BAL index for the transaction's position in the
+    /// block, then executes and commits the transaction while exposing the raw execution result to
+    /// the closure.
+    ///
+    /// BAL uses index `0` for pre-execution changes, transaction indexes are shifted by one
+    /// (`tx_index + 1`) and post-execution changes use the index after the last transaction. This
+    /// means transaction `0` is executed at BAL index `1`, transaction `1` at BAL index `2`, and so
+    /// on.
+    fn execute_transaction_with_index_and_result_closure(
+        &mut self,
+        tx: impl ExecutableTx<Self>,
+        tx_index: usize,
+        f: impl FnOnce(&Self::Result),
+    ) -> Result<GasOutput, BlockExecutionError>
+    where
+        <Self::Evm as Evm>::DB: BalIndexedDatabase,
+    {
+        self.evm_mut().db_mut().set_bal_index(tx_index as u64 + 1);
+        self.execute_transaction_with_result_closure(tx, f)
+    }
+
     /// Executes a single transaction and applies execution result to internal state. Invokes the
-    /// given closure with an internal [`ExecutionResult`] produced by the EVM.
+    /// given closure with an internal [`Self::Result`](BlockExecutor::Result) produced by the EVM.
     ///
     /// This method is similar to [`execute_transaction`](Self::execute_transaction) but provides
     /// access to the raw execution result before it's converted to a receipt. This is useful for:
@@ -274,8 +325,8 @@ pub trait BlockExecutor {
     fn execute_transaction_with_result_closure(
         &mut self,
         tx: impl ExecutableTx<Self>,
-        f: impl FnOnce(&ExecutionResult<<Self::Evm as Evm>::HaltReason>),
-    ) -> Result<u64, BlockExecutionError> {
+        f: impl FnOnce(&Self::Result),
+    ) -> Result<GasOutput, BlockExecutionError> {
         self.execute_transaction_with_commit_condition(tx, |res| {
             f(res);
             CommitChanges::Yes
@@ -284,8 +335,8 @@ pub trait BlockExecutor {
     }
 
     /// Executes a single transaction and applies execution result to internal state. Invokes the
-    /// given closure with an internal [`ExecutionResult`] produced by the EVM, and commits the
-    /// transaction to the state on [`CommitChanges::Yes`].
+    /// given closure with an internal [`Self::Result`](BlockExecutor::Result) produced by the EVM,
+    /// and commits the transaction to the state on [`CommitChanges::Yes`].
     ///
     /// This is the most flexible transaction execution method, allowing conditional commitment
     /// based on the execution result. The closure receives the execution result and returns
@@ -306,16 +357,16 @@ pub trait BlockExecutor {
     fn execute_transaction_with_commit_condition(
         &mut self,
         tx: impl ExecutableTx<Self>,
-        f: impl FnOnce(&ExecutionResult<<Self::Evm as Evm>::HaltReason>) -> CommitChanges,
-    ) -> Result<Option<u64>, BlockExecutionError> {
+        f: impl FnOnce(&Self::Result) -> CommitChanges,
+    ) -> Result<Option<GasOutput>, BlockExecutionError> {
         // Execute transaction without committing
         let output = self.execute_transaction_without_commit(tx)?;
 
-        if !f(&output.result().result).should_commit() {
+        if !f(&output).should_commit() {
             return Ok(None);
         }
 
-        let gas_used = self.commit_transaction(output)?;
+        let gas_used = self.commit_transaction(output);
         Ok(Some(gas_used))
     }
 
@@ -343,11 +394,11 @@ pub trait BlockExecutor {
     /// [`execute_transaction_without_commit`](Self::execute_transaction_without_commit)
     /// and applies the state changes, updates gas accounting, and generates a receipt.
     ///
-    /// Returns the gas used by the transaction.
+    /// Returns the gas used by the transaction (including both regular and state gas).
     ///
     /// # Parameters
     /// - `output`: The transaction output containing execution result and state changes
-    fn commit_transaction(&mut self, output: Self::Result) -> Result<u64, BlockExecutionError>;
+    fn commit_transaction(&mut self, output: Self::Result) -> GasOutput;
 
     /// Applies any necessary changes after executing the block's transactions, completes execution
     /// and returns the underlying EVM along with execution result.
@@ -363,19 +414,6 @@ pub trait BlockExecutor {
         Self: Sized,
     {
         self.finish().map(|(_, result)| result)
-    }
-
-    /// Sets a hook to be called after each state change during execution.
-    fn set_state_hook(&mut self, hook: Option<Box<dyn OnStateHook>>);
-
-    /// A builder-style helper to invoke [`BlockExecutor::set_state_hook`].
-    #[must_use]
-    fn with_state_hook(mut self, hook: Option<Box<dyn OnStateHook>>) -> Self
-    where
-        Self: Sized,
-    {
-        self.set_state_hook(hook);
-        self
     }
 
     /// Exposes mutable reference to EVM.
@@ -426,9 +464,9 @@ pub trait BlockExecutor {
 }
 
 /// A result of transaction execution.
-pub trait TxResult {
+pub trait TxResult: Send + 'static {
     /// Halt reason.
-    type HaltReason;
+    type HaltReason: Send + 'static;
 
     /// Returns the inner EVM result.
     fn result(&self) -> &ResultAndState<Self::HaltReason>;
@@ -439,30 +477,8 @@ pub trait TxResult {
 
 /// A helper trait encapsulating the constraints on [`BlockExecutor`] produced by the
 /// [`BlockExecutorFactory`] to avoid duplicating them in every implementation.
-pub trait BlockExecutorFor<'a, F: BlockExecutorFactory + ?Sized, DB, I = NoOpInspector>
-where
-    Self: BlockExecutor<
-        Evm = <F::EvmFactory as EvmFactory>::Evm<DB, I>,
-        Transaction = F::Transaction,
-        Receipt = F::Receipt,
-    >,
-    DB: StateDB + 'a,
-    I: Inspector<<F::EvmFactory as EvmFactory>::Context<DB>> + 'a,
-{
-}
-
-impl<'a, F, DB, I, T> BlockExecutorFor<'a, F, DB, I> for T
-where
-    F: BlockExecutorFactory,
-    DB: StateDB + 'a,
-    I: Inspector<<F::EvmFactory as EvmFactory>::Context<DB>> + 'a,
-    T: BlockExecutor<
-        Evm = <F::EvmFactory as EvmFactory>::Evm<DB, I>,
-        Transaction = F::Transaction,
-        Receipt = F::Receipt,
-    >,
-{
-}
+pub type BlockExecutorFor<'a, F, DB, I = NoOpInspector> =
+    <F as BlockExecutorFactory>::Executor<'a, DB, I>;
 
 /// A factory that can create [`BlockExecutor`]s.
 ///
@@ -493,6 +509,18 @@ where
 pub trait BlockExecutorFactory: 'static {
     /// The EVM factory used by the executor.
     type EvmFactory: EvmFactory;
+
+    /// Result type produced by the executor for each transaction.
+    ///
+    /// This is the concrete [`BlockExecutor::Result`] type returned by executors created from this
+    /// factory. It captures the raw EVM execution output before it is committed into block state
+    /// and converted into a receipt.
+    ///
+    /// Exposing this type on the factory allows generic callers that only know the
+    /// [`BlockExecutorFactory`] to name the per-transaction execution result produced by its
+    /// executors. The result's halt reason must match the halt reason used by the configured
+    /// [`EvmFactory`].
+    type TxExecutionResult: TxResult<HaltReason = <Self::EvmFactory as EvmFactory>::HaltReason>;
 
     /// Context required for block execution beyond what the EVM provides (e.g.
     /// [`EvmEnv`](crate::EvmEnv))
@@ -536,6 +564,14 @@ pub trait BlockExecutorFactory: 'static {
 
     /// Receipt type produced by the executor, see [`BlockExecutor::Receipt`].
     type Receipt;
+
+    /// The executor type this factory produces.
+    type Executor<'a, DB: StateDB, I: Inspector<<Self::EvmFactory as EvmFactory>::Context<DB>>>: BlockExecutor<
+        Evm = <Self::EvmFactory as EvmFactory>::Evm<DB, I>,
+        Transaction = Self::Transaction,
+        Receipt = Self::Receipt,
+        Result = Self::TxExecutionResult,
+    >;
 
     /// Reference to EVM factory used by the executor.
     fn evm_factory(&self) -> &Self::EvmFactory;
@@ -583,8 +619,8 @@ pub trait BlockExecutorFactory: 'static {
         &'a self,
         evm: <Self::EvmFactory as EvmFactory>::Evm<DB, I>,
         ctx: Self::ExecutionCtx<'a>,
-    ) -> impl BlockExecutorFor<'a, Self, DB, I>
+    ) -> Self::Executor<'a, DB, I>
     where
-        DB: StateDB + 'a,
-        I: Inspector<<Self::EvmFactory as EvmFactory>::Context<DB>> + 'a;
+        DB: StateDB,
+        I: Inspector<<Self::EvmFactory as EvmFactory>::Context<DB>>;
 }

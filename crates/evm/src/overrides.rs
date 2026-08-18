@@ -3,7 +3,7 @@
 //! This module provides helper functions for RPC implementations, including:
 //! - Block and state overrides
 
-use alloc::{boxed::Box, collections::BTreeMap};
+use alloc::collections::BTreeMap;
 use alloy_primitives::{keccak256, map::HashMap, Address, B256, U256};
 use alloy_rpc_types_eth::{
     state::{AccountOverride, StateOverride},
@@ -12,8 +12,9 @@ use alloy_rpc_types_eth::{
 use revm::{
     bytecode::BytecodeDecodeError,
     context::BlockEnv,
+    context_interface::block::BlobExcessGasAndPrice,
     database::{CacheDB, State},
-    state::{Account, AccountStatus, Bytecode, EvmStorageSlot},
+    state::{Account, AccountStatus, Bytecode, EvmStorageSlot, TransactionId},
     Database, DatabaseCommit,
 };
 
@@ -77,6 +78,7 @@ where
         coinbase,
         random,
         base_fee,
+        blob_base_fee,
         block_hash,
         ..
     } = BlockOverrides { ..overrides };
@@ -106,6 +108,14 @@ where
     }
     if let Some(base_fee) = base_fee {
         env.basefee = base_fee.saturating_to();
+    }
+    if let Some(blob_base_fee) = blob_base_fee {
+        let excess_blob_gas =
+            env.blob_excess_gas_and_price.map(|blob| blob.excess_blob_gas).unwrap_or_default();
+        env.blob_excess_gas_and_price = Some(BlobExcessGasAndPrice {
+            excess_blob_gas,
+            blob_gasprice: blob_base_fee.saturating_to(),
+        });
     }
 }
 
@@ -147,13 +157,8 @@ where
     }
 
     // Create a new account marked as touched
-    let mut acc = revm::state::Account {
-        info: info.clone(),
-        original_info: Box::new(info),
-        status: AccountStatus::Touched,
-        storage: Default::default(),
-        transaction_id: 0,
-    };
+    let mut acc = revm::state::Account::from(info);
+    acc.status = AccountStatus::Touched;
 
     let storage_diff = match (account_override.state, account_override.state_diff) {
         (Some(_), Some(_)) => return Err(StateOverrideError::BothStateAndStateDiff(account)),
@@ -163,13 +168,9 @@ where
         // used.
         (Some(state), None) => {
             // Destroy the account to ensure that its storage is cleared
-            db.commit(HashMap::from_iter([(
-                account,
-                Account {
-                    status: AccountStatus::SelfDestructed | AccountStatus::Touched,
-                    ..Default::default()
-                },
-            )]));
+            let mut destroyed = Account::default();
+            destroyed.status = AccountStatus::SelfDestructed | AccountStatus::Touched;
+            db.commit(HashMap::from_iter([(account, destroyed)]));
             // Mark the account as created to ensure that old storage is not read
             acc.mark_created();
             Some(state)
@@ -197,7 +198,7 @@ where
                     original_value: (!value).into(),
                     present_value: value.into(),
                     is_cold: false,
-                    transaction_id: 0,
+                    transaction_id: TransactionId::ZERO,
                 },
             );
         }
@@ -213,6 +214,25 @@ mod tests {
     use super::*;
     use alloy_primitives::{address, bytes};
     use revm::database::EmptyDB;
+
+    #[test]
+    fn test_block_override_blob_base_fee() {
+        let mut db = CacheDB::new(EmptyDB::new());
+        let mut env = BlockEnv {
+            blob_excess_gas_and_price: Some(BlobExcessGasAndPrice {
+                excess_blob_gas: 42,
+                blob_gasprice: 1,
+            }),
+            ..Default::default()
+        };
+
+        let overrides = BlockOverrides::default().with_blob_base_fee(U256::from(12345));
+        apply_block_overrides(overrides, &mut db, &mut env);
+
+        let blob = env.blob_excess_gas_and_price.unwrap();
+        assert_eq!(blob.excess_blob_gas, 42);
+        assert_eq!(blob.blob_gasprice, 12345);
+    }
 
     #[test]
     fn test_state_override_state() {

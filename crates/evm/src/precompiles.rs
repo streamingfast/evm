@@ -1,18 +1,23 @@
 //! Helpers for dealing with Precompiles.
 
 use crate::{Database, EvmInternals};
-use alloc::{borrow::Cow, boxed::Box, string::String, sync::Arc, vec::Vec};
+use alloc::{
+    borrow::Cow,
+    boxed::Box,
+    string::{String, ToString},
+    vec::Vec,
+};
 use alloy_consensus::transaction::Either;
 use alloy_primitives::{
     map::{AddressMap, AddressSet},
-    Address, Bytes, U256,
+    Address, U256,
 };
 use core::fmt::{self, Debug, Display};
 use revm::{
-    context::{ContextTr, LocalContextTr},
-    handler::{EthPrecompiles, PrecompileProvider},
-    interpreter::{CallInput, CallInputs, Gas, InstructionResult, InterpreterResult},
-    precompile::{PrecompileError, PrecompileFn, PrecompileId, PrecompileResult, Precompiles},
+    context::ContextTr,
+    handler::{precompile_output_to_interpreter_result, EthPrecompiles, PrecompileProvider},
+    interpreter::{CallInputs, InterpreterResult},
+    precompile::{PrecompileFn, PrecompileId, PrecompileResult, Precompiles},
     Context, Journal,
 };
 
@@ -29,12 +34,11 @@ const fn precompile_id_supports_caching(id: &PrecompileId) -> bool {
 ///
 /// This is an optimization that allows us to keep using the static precompiles
 /// until we need to modify them, at which point we convert to the dynamic representation.
-#[derive(Clone)]
 pub struct PrecompilesMap {
     /// The wrapped precompiles in their current representation.
     precompiles: PrecompilesKind,
     /// An optional dynamic precompile loader that can lookup precompiles dynamically.
-    lookup: Option<Arc<dyn PrecompileLookup>>,
+    lookup: Option<Box<dyn PrecompileLookup>>,
 }
 
 impl PrecompilesMap {
@@ -51,7 +55,7 @@ impl PrecompilesMap {
     /// Maps a precompile at the given address using the provided function.
     pub fn map_precompile<F>(&mut self, address: &Address, f: F)
     where
-        F: FnOnce(DynPrecompile) -> DynPrecompile + Send + Sync + 'static,
+        F: FnOnce(DynPrecompile) -> DynPrecompile + 'static,
     {
         let dyn_precompiles = self.ensure_dynamic_precompiles();
 
@@ -155,7 +159,7 @@ impl PrecompilesMap {
         F: FnOnce(Option<DynPrecompile>) -> Option<DynPrecompile>,
     {
         let dyn_precompiles = self.ensure_dynamic_precompiles();
-        let current = dyn_precompiles.inner.get(address).cloned();
+        let current = dyn_precompiles.inner.remove(address);
 
         // apply the transformation function
         let result = f(current);
@@ -168,7 +172,6 @@ impl PrecompilesMap {
             }
             None => {
                 // remove the precompile if the transformation returned None
-                dyn_precompiles.inner.remove(address);
                 dyn_precompiles.addresses.remove(address);
             }
         }
@@ -180,7 +183,7 @@ impl PrecompilesMap {
     /// This is a consuming version of [`map_precompile`](Self::map_precompile) that returns `Self`.
     pub fn with_mapped_precompile<F>(mut self, address: &Address, f: F) -> Self
     where
-        F: FnOnce(DynPrecompile) -> DynPrecompile + Send + Sync + 'static,
+        F: FnOnce(DynPrecompile) -> DynPrecompile + 'static,
     {
         self.map_precompile(address, f);
         self
@@ -396,7 +399,23 @@ impl PrecompilesMap {
     where
         L: PrecompileLookup + 'static,
     {
-        self.lookup = Some(Arc::new(lookup));
+        self.lookup = Some(Box::new(lookup));
+    }
+
+    /// Maps the dynamic precompile lookup function while preserving access to the previous lookup.
+    ///
+    /// This is useful when layering additional lookup behavior on top of an existing dynamic
+    /// resolver. The mapper receives the requested address and the previous lookup, if one was
+    /// installed. Callers can delegate to the previous lookup for addresses they do not handle.
+    pub fn map_precompile_lookup<F>(&mut self, f: F)
+    where
+        F: Fn(&Address, Option<&dyn PrecompileLookup>) -> Option<DynPrecompile>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let previous = self.lookup.take();
+        self.lookup = Some(Box::new(move |address: &Address| f(address, previous.as_deref())));
     }
 
     /// Builder-style method to set a dynamic precompile lookup function.
@@ -411,6 +430,21 @@ impl PrecompilesMap {
         L: PrecompileLookup + 'static,
     {
         self.set_precompile_lookup(lookup);
+        self
+    }
+
+    /// Builder-style method to map the dynamic precompile lookup function.
+    ///
+    /// This is a consuming version of [`map_precompile_lookup`](Self::map_precompile_lookup)
+    /// that returns `Self` for method chaining.
+    pub fn with_mapped_precompile_lookup<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&Address, Option<&dyn PrecompileLookup>) -> Option<DynPrecompile>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.map_precompile_lookup(f);
         self
     }
 
@@ -436,10 +470,7 @@ impl PrecompilesMap {
             };
 
             for (&addr, pc) in static_precompiles.inner().iter() {
-                dynamic.inner.insert(
-                    addr,
-                    DynPrecompile::from((pc.precompile_id().clone(), *pc.precompile())),
-                );
+                dynamic.inner.insert(addr, DynPrecompile(Box::new(pc.clone())));
                 dynamic.addresses.insert(addr);
             }
 
@@ -540,38 +571,16 @@ where
             return Ok(None);
         };
 
-        let mut result = InterpreterResult {
-            result: InstructionResult::Return,
-            gas: Gas::new(inputs.gas_limit),
-            output: Bytes::new(),
-        };
-
         let (block, tx, cfg, journaled_state, _, local) = context.all_mut();
 
-        // Execute the precompile
-        let r;
-        let input_bytes = match &inputs.input {
-            CallInput::SharedBuffer(range) => {
-                // `map_or` does not work here as we use `r` to extend lifetime of the slice
-                // and return it.
-                #[allow(clippy::option_if_let_else)]
-                if let Some(slice) = local.shared_memory_buffer_slice(range.clone()) {
-                    r = slice;
-                    &*r
-                } else {
-                    &[]
-                }
-            }
-            CallInput::Bytes(bytes) => bytes.as_ref(),
-        };
-
-        let precompile_result = {
+        let precompile_output = {
             let _span =
-                tracing::debug_span!("precompile", name = precompile.precompile_id().name(),)
+                tracing::trace_span!("precompile", name = precompile.precompile_id().name(),)
                     .entered();
             precompile.call(PrecompileInput {
-                data: input_bytes,
+                data: inputs.input.as_bytes_local(local).as_ref(),
                 gas: inputs.gas_limit,
+                reservoir: inputs.reservoir,
                 caller: inputs.caller,
                 value: inputs.call_value(),
                 is_static: inputs.is_static,
@@ -579,34 +588,17 @@ where
                 target_address: inputs.target_address,
                 bytecode_address: inputs.bytecode_address,
             })
-        };
+        }
+        .map_err(|e| e.to_string())?;
 
-        match precompile_result {
-            Ok(output) => {
-                let underflow = result.gas.record_cost(output.gas_used);
-                assert!(underflow, "Gas underflow is not possible");
-                result.result = if output.reverted {
-                    InstructionResult::Revert
-                } else {
-                    InstructionResult::Return
-                };
-                result.output = output.bytes;
-            }
-            Err(PrecompileError::Fatal(e)) => return Err(e),
-            Err(e) => {
-                result.result = if e.is_oog() {
-                    InstructionResult::PrecompileOOG
-                } else {
-                    InstructionResult::PrecompileError
-                };
-            }
-        };
-
-        Ok(Some(result))
+        Ok(Some(precompile_output_to_interpreter_result(precompile_output, inputs.gas_limit)))
     }
 
-    fn warm_addresses(&self) -> Box<impl Iterator<Item = Address>> {
-        Box::new(self.addresses().copied())
+    fn warm_addresses(&self) -> &AddressSet {
+        match &self.precompiles {
+            PrecompilesKind::Builtin(precompiles) => precompiles.addresses_set(),
+            PrecompilesKind::Dynamic(dyn_precompiles) => &dyn_precompiles.addresses,
+        }
     }
 
     fn contains(&self, address: &Address) -> bool {
@@ -618,7 +610,6 @@ where
 ///
 /// This is an optimization that allows us to keep using the static precompiles
 /// until we need to modify them, at which point we convert to the dynamic representation.
-#[derive(Clone)]
 enum PrecompilesKind {
     /// Static builtin precompiles.
     Builtin(Cow<'static, Precompiles>),
@@ -627,30 +618,29 @@ enum PrecompilesKind {
 }
 
 /// A dynamic precompile implementation that can be modified at runtime.
-#[derive(Clone)]
-pub struct DynPrecompile(pub(crate) Arc<dyn Precompile + Send + Sync>);
+pub struct DynPrecompile(pub(crate) Box<dyn Precompile>);
 
 impl DynPrecompile {
     /// Creates a new [`DynPrecompiles`] with the given closure.
     pub fn new<F>(id: PrecompileId, f: F) -> Self
     where
-        F: Fn(PrecompileInput<'_>) -> PrecompileResult + Send + Sync + 'static,
+        F: Fn(PrecompileInput<'_>) -> PrecompileResult + 'static,
     {
-        Self(Arc::new((id, f)))
+        Self(Box::new((id, f)))
     }
 
     /// Creates a new [`DynPrecompiles`] with the given closure and
     /// [`Precompile::supports_caching`] returning `false`.
     pub fn new_stateful<F>(id: PrecompileId, f: F) -> Self
     where
-        F: Fn(PrecompileInput<'_>) -> PrecompileResult + Send + Sync + 'static,
+        F: Fn(PrecompileInput<'_>) -> PrecompileResult + 'static,
     {
-        Self(Arc::new(StatefulPrecompile((id, f))))
+        Self(Box::new(StatefulPrecompile((id, f))))
     }
 
     /// Flips [`Precompile::supports_caching`] to `false`.
     pub fn stateful(self) -> Self {
-        Self(Arc::new(StatefulPrecompile(self.0)))
+        Self(Box::new(StatefulPrecompile(self.0)))
     }
 }
 
@@ -664,7 +654,7 @@ impl core::fmt::Debug for DynPrecompile {
 ///
 /// This structure stores dynamic precompiles that can be modified at runtime,
 /// unlike the static `Precompiles` struct from revm.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct DynPrecompiles {
     /// Precompiles
     inner: AddressMap<DynPrecompile>,
@@ -693,6 +683,8 @@ pub struct PrecompileInput<'a> {
     pub data: &'a [u8],
     /// Gas limit.
     pub gas: u64,
+    /// State gas reservoir (EIP-8037). Zero on mainnet.
+    pub reservoir: u64,
     /// Caller address.
     pub caller: Address,
     /// Value sent with the call.
@@ -762,12 +754,18 @@ impl<'a> PrecompileInput<'a> {
 }
 
 /// Trait for implementing precompiled contracts.
-#[auto_impl::auto_impl(&, Arc)]
+#[auto_impl::auto_impl(&, Box, Arc)]
 pub trait Precompile {
     /// Returns precompile ID.
     fn precompile_id(&self) -> &PrecompileId;
 
     /// Execute the precompile with the given input data, gas limit, and caller address.
+    ///
+    /// `Ok(PrecompileOutput)` covers non-fatal outcomes (success, revert, halt such as
+    /// out-of-gas), distinguished by [`PrecompileOutput::status`]. `Err(PrecompileError)` is
+    /// reserved for fatal errors that abort EVM execution.
+    ///
+    /// [`PrecompileOutput::status`]: revm::precompile::PrecompileOutput::status
     fn call(&self, input: PrecompileInput<'_>) -> PrecompileResult;
 
     /// Returns whether this precompile's results should be cached.
@@ -807,7 +805,7 @@ pub trait Precompile {
 
 impl<F> Precompile for (PrecompileId, F)
 where
-    F: Fn(PrecompileInput<'_>) -> PrecompileResult + Send + Sync,
+    F: Fn(PrecompileInput<'_>) -> PrecompileResult,
 {
     fn precompile_id(&self) -> &PrecompileId {
         &self.0
@@ -824,7 +822,7 @@ where
 
 impl<F> Precompile for (&PrecompileId, F)
 where
-    F: Fn(PrecompileInput<'_>) -> PrecompileResult + Send + Sync,
+    F: Fn(PrecompileInput<'_>) -> PrecompileResult,
 {
     fn precompile_id(&self) -> &PrecompileId {
         self.0
@@ -845,7 +843,7 @@ impl Precompile for revm::precompile::Precompile {
     }
 
     fn call(&self, input: PrecompileInput<'_>) -> PrecompileResult {
-        self.precompile()(input.data, input.gas)
+        self.execute(input.data, input.gas, input.reservoir)
     }
 
     fn supports_caching(&self) -> bool {
@@ -855,7 +853,7 @@ impl Precompile for revm::precompile::Precompile {
 
 impl<F> From<F> for DynPrecompile
 where
-    F: Fn(PrecompileInput<'_>) -> PrecompileResult + Send + Sync + 'static,
+    F: Fn(PrecompileInput<'_>) -> PrecompileResult + 'static,
 {
     fn from(f: F) -> Self {
         Self::new(PrecompileId::Custom("closure".into()), f)
@@ -864,23 +862,27 @@ where
 
 impl From<PrecompileFn> for DynPrecompile {
     fn from(f: PrecompileFn) -> Self {
-        let p = move |input: PrecompileInput<'_>| f(input.data, input.gas);
+        let p = move |input: PrecompileInput<'_>| -> PrecompileResult {
+            f(input.data, input.gas, input.reservoir)
+        };
         p.into()
     }
 }
 
 impl<F> From<(PrecompileId, F)> for DynPrecompile
 where
-    F: Fn(PrecompileInput<'_>) -> PrecompileResult + Send + Sync + 'static,
+    F: Fn(PrecompileInput<'_>) -> PrecompileResult + 'static,
 {
     fn from((id, f): (PrecompileId, F)) -> Self {
-        Self(Arc::new((id, f)))
+        Self(Box::new((id, f)))
     }
 }
 
 impl From<(PrecompileId, PrecompileFn)> for DynPrecompile {
     fn from((id, f): (PrecompileId, PrecompileFn)) -> Self {
-        let p = move |input: PrecompileInput<'_>| f(input.data, input.gas);
+        let p = move |input: PrecompileInput<'_>| -> PrecompileResult {
+            f(input.data, input.gas, input.reservoir)
+        };
         (id, p).into()
     }
 }
@@ -942,7 +944,7 @@ impl<P: Precompile> Precompile for StatefulPrecompile<P> {
 ///
 /// This trait allows for runtime resolution of precompiles that aren't known
 /// at initialization time.
-pub trait PrecompileLookup: Send + Sync {
+pub trait PrecompileLookup {
     /// Looks up a precompile at the given address.
     ///
     /// Returns `Some(precompile)` if a precompile exists at the address,
@@ -953,7 +955,7 @@ pub trait PrecompileLookup: Send + Sync {
 /// Implement PrecompileLookup for closure types
 impl<F> PrecompileLookup for F
 where
-    F: Fn(&Address) -> Option<DynPrecompile> + Send + Sync,
+    F: Fn(&Address) -> Option<DynPrecompile>,
 {
     fn lookup(&self, address: &Address) -> Option<DynPrecompile> {
         self(address)
@@ -1018,6 +1020,7 @@ mod tests {
             .call(PrecompileInput {
                 data: &test_input,
                 gas: gas_limit,
+                reservoir: 0,
                 caller: Address::ZERO,
                 value: U256::ZERO,
                 is_static: false,
@@ -1036,7 +1039,7 @@ mod tests {
         spec_precompiles.map_precompile(&identity_address, move |_original_dyn| {
             // create a new DynPrecompile that always returns our constant
             (|_input: PrecompileInput<'_>| -> PrecompileResult {
-                Ok(PrecompileOutput::new(10, Bytes::from_static(b"constant value")))
+                Ok(PrecompileOutput::new(10, Bytes::from_static(b"constant value"), 0))
             })
             .into()
         });
@@ -1053,6 +1056,7 @@ mod tests {
             .call(PrecompileInput {
                 data: &test_input,
                 gas: gas_limit,
+                reservoir: 0,
                 caller: Address::ZERO,
                 value: U256::ZERO,
                 is_static: false,
@@ -1080,7 +1084,7 @@ mod tests {
             let _timestamp = input.internals.block_env().timestamp();
             let mut output = b"processed: ".to_vec();
             output.extend_from_slice(input.data.as_ref());
-            Ok(PrecompileOutput::new(15, Bytes::from(output)))
+            Ok(PrecompileOutput::new(15, Bytes::from(output), 0))
         };
 
         let dyn_precompile: DynPrecompile = closure_precompile.into();
@@ -1089,6 +1093,7 @@ mod tests {
             .call(PrecompileInput {
                 data: &test_input,
                 gas: gas_limit,
+                reservoir: 0,
                 caller: Address::ZERO,
                 value: U256::ZERO,
                 is_static: false,
@@ -1097,14 +1102,15 @@ mod tests {
                 bytecode_address: Address::ZERO,
             })
             .unwrap();
-        assert_eq!(result.gas_used, 15);
+        let gas_used = result.gas_used;
+        assert_eq!(gas_used, 15);
         assert_eq!(result.bytes, expected_output);
     }
 
     #[test]
     fn test_supports_caching() {
         let closure_precompile = |_input: PrecompileInput<'_>| -> PrecompileResult {
-            Ok(PrecompileOutput::new(10, Bytes::from_static(b"output")))
+            Ok(PrecompileOutput::new(10, Bytes::from_static(b"output"), 0))
         };
 
         let dyn_precompile: DynPrecompile = closure_precompile.into();
@@ -1149,12 +1155,7 @@ mod tests {
         spec_precompiles.set_precompile_lookup(move |address: &Address| {
             if address.as_slice().starts_with(&dynamic_prefix) {
                 Some(DynPrecompile::new(PrecompileId::Custom("dynamic".into()), |_input| {
-                    Ok(PrecompileOutput {
-                        gas_used: 100,
-                        gas_refunded: 0,
-                        bytes: Bytes::from("dynamic precompile response"),
-                        reverted: false,
-                    })
+                    Ok(PrecompileOutput::new(100, Bytes::from("dynamic precompile response"), 0))
                 }))
             } else {
                 None
@@ -1171,11 +1172,13 @@ mod tests {
         assert!(dynamic_precompile.is_some(), "Dynamic precompile should be found");
 
         // Execute the dynamic precompile
+        let gas_limit = 1000;
         let result = dynamic_precompile
             .unwrap()
             .call(PrecompileInput {
                 data: &[],
-                gas: 1000,
+                gas: gas_limit,
+                reservoir: 0,
                 caller: Address::ZERO,
                 value: U256::ZERO,
                 is_static: false,
@@ -1184,12 +1187,45 @@ mod tests {
                 bytecode_address: dynamic_address,
             })
             .unwrap();
-        assert_eq!(result.gas_used, 100);
+        let gas_used = result.gas_used;
+        assert_eq!(gas_used, 100);
         assert_eq!(result.bytes, Bytes::from("dynamic precompile response"));
 
         // Test non-matching address returns None
         let non_matching_address = address!("0x1234000000000000000000000000000000000001");
         assert!(spec_precompiles.get(&non_matching_address).is_none());
+    }
+
+    #[test]
+    fn test_map_precompile_lookup_preserves_previous_lookup() {
+        let eth_precompiles = EthPrecompiles::new(SpecId::default());
+        let mut spec_precompiles = PrecompilesMap::from(eth_precompiles);
+
+        let previous_lookup_address = address!("0x1000000000000000000000000000000000000001");
+        let mapped_lookup_address = address!("0x2000000000000000000000000000000000000001");
+        let missing_address = address!("0x3000000000000000000000000000000000000001");
+
+        spec_precompiles.set_precompile_lookup(move |address: &Address| {
+            (address == &previous_lookup_address).then(|| {
+                DynPrecompile::new(PrecompileId::Custom("previous".into()), |_input| {
+                    Ok(PrecompileOutput::new(100, Bytes::new(), 0))
+                })
+            })
+        });
+
+        spec_precompiles.map_precompile_lookup(move |address, previous| {
+            if address == &mapped_lookup_address {
+                return Some(DynPrecompile::new(PrecompileId::Custom("mapped".into()), |_input| {
+                    Ok(PrecompileOutput::new(200, Bytes::new(), 0))
+                }));
+            }
+
+            previous.and_then(|lookup| lookup.lookup(address))
+        });
+
+        assert!(spec_precompiles.get(&previous_lookup_address).is_some());
+        assert!(spec_precompiles.get(&mapped_lookup_address).is_some());
+        assert!(spec_precompiles.get(&missing_address).is_none());
     }
 
     #[test]
@@ -1211,6 +1247,7 @@ mod tests {
             .call(PrecompileInput {
                 data: &test_input,
                 gas: gas_limit,
+                reservoir: 0,
                 caller: Address::ZERO,
                 value: U256::ZERO,
                 is_static: false,
@@ -1241,6 +1278,7 @@ mod tests {
             .call(PrecompileInput {
                 data: &test_input,
                 gas: gas_limit,
+                reservoir: 0,
                 caller: Address::ZERO,
                 value: U256::ZERO,
                 is_static: false,
@@ -1292,6 +1330,7 @@ mod tests {
             .call(PrecompileInput {
                 data: &test_input,
                 gas: gas_limit,
+                reservoir: 0,
                 caller: Address::ZERO,
                 value: U256::ZERO,
                 is_static: false,
